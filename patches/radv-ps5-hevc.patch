@@ -1,0 +1,152 @@
+diff --git a/src/amd/vulkan/radv_video.c b/src/amd/vulkan/radv_video.c
+index f58d693..e49be53 100644
+--- a/src/amd/vulkan/radv_video.c
++++ b/src/amd/vulkan/radv_video.c
+@@ -6,6 +6,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <stdlib.h>
+ #include "util/vl_zscan_data.h"
+ #include "ac_vcn_dec.h"
+ 
+@@ -617,6 +618,13 @@ radv_GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice physicalDevice, cons
+       pCapabilities->minCodedExtent.height = ecap->min_height;
+       pCapabilities->maxCodedExtent.width = ecap->max_width;
+       pCapabilities->maxCodedExtent.height = ecap->max_height;
++      /* PS5 (GFX1013): HEVC output verified correct up to height 4096 (4160 corrupts).
++       * SteamVR stacks 4 views; a 2304 limit shrinks each one to 576 px. */
++      if (pdev->info.family == CHIP_GFX1013 &&
++          pVideoProfile->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR) {
++         const char *h = getenv("RADV_PS5_HEVC_MAX_HEIGHT");
++         pCapabilities->maxCodedExtent.height = h && atoi(h) >= 128 ? MIN2(atoi(h), 4096) : 4096;
++      }
+       pCapabilities->maxDpbSlots = ecap->max_dpb_slots;
+       pCapabilities->maxActiveReferencePictures = ecap->max_active_refs;
+ 
+diff --git a/src/amd/vulkan/radv_video_enc.c b/src/amd/vulkan/radv_video_enc.c
+index 0a13fc1..ac647d2 100644
+--- a/src/amd/vulkan/radv_video_enc.c
++++ b/src/amd/vulkan/radv_video_enc.c
+@@ -25,6 +25,8 @@
+  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+  *
+  **************************************************************************/
++#include <stdlib.h>
++
+ #include "tools/radv_debug.h"
+ #include "radv_buffer.h"
+ #include "radv_cs.h"
+@@ -372,6 +374,23 @@ radv_enc_h264_pic_type(enum StdVideoH264PictureType type)
+    }
+ }
+ 
++/* PS5 (GFX1013): on HEVC P frames VCN reads the reference luma plane as chroma.
++ * Workaround: encode every HEVC frame as intra. RADV_PS5_HEVC_INTRA=0 disables it. */
++static bool
++ps5_hevc_intra(void)
++{
++   const char *e = getenv("RADV_PS5_HEVC_INTRA");
++   return !(e && e[0] == '0');
++}
++
++static StdVideoH265PictureType
++ps5_h265_pic_type(StdVideoH265PictureType type)
++{
++   if (!ps5_hevc_intra())
++      return type;
++   return type == STD_VIDEO_H265_PICTURE_TYPE_IDR ? type : STD_VIDEO_H265_PICTURE_TYPE_I;
++}
++
+ static uint32_t
+ radv_enc_h265_pic_type(enum StdVideoH265PictureType type)
+ {
+@@ -1418,7 +1437,7 @@ radv_enc_slice_header_hevc(struct radv_cmd_buffer *cmd_buffer, const VkVideoEnco
+    inst_index++;
+ 
+    /* slice_type */
+-   switch (pic->pic_type) {
++   switch (ps5_h265_pic_type(pic->pic_type)) {
+    case STD_VIDEO_H265_PICTURE_TYPE_I:
+    case STD_VIDEO_H265_PICTURE_TYPE_IDR:
+       radv_enc_code_ue(cmd_buffer, 0x2);
+@@ -1485,7 +1504,7 @@ radv_enc_slice_header_hevc(struct radv_cmd_buffer *cmd_buffer, const VkVideoEnco
+       inst_index++;
+    }
+ 
+-   if ((pic->pic_type == STD_VIDEO_H265_PICTURE_TYPE_P) || (pic->pic_type == STD_VIDEO_H265_PICTURE_TYPE_B)) {
++   if ((ps5_h265_pic_type(pic->pic_type) == STD_VIDEO_H265_PICTURE_TYPE_P) || (ps5_h265_pic_type(pic->pic_type) == STD_VIDEO_H265_PICTURE_TYPE_B)) {
+       /* it never has to be 1 since we only support one L0 pic */
+       radv_enc_code_fixed_bits(cmd_buffer, 0 /* slice->flags.num_ref_idx_active_override_flag */, 1);
+ 
+@@ -1496,19 +1515,19 @@ radv_enc_slice_header_hevc(struct radv_cmd_buffer *cmd_buffer, const VkVideoEnco
+          radv_enc_code_fixed_bits(cmd_buffer, rl->flags.ref_pic_list_modification_flag_l0, 1);
+          for (unsigned i = 0; i <= num_ref_l0_minus1; i++)
+             radv_enc_code_fixed_bits(cmd_buffer, rl->list_entry_l0[i], num_pic_bits);
+-         if (pic->pic_type == STD_VIDEO_H265_PICTURE_TYPE_B) {
++         if (ps5_h265_pic_type(pic->pic_type) == STD_VIDEO_H265_PICTURE_TYPE_B) {
+             unsigned num_ref_l1_minus1 = 0;
+             radv_enc_code_fixed_bits(cmd_buffer, rl->flags.ref_pic_list_modification_flag_l1, 1);
+             for (unsigned i = 0; i <= num_ref_l1_minus1; i++)
+                radv_enc_code_fixed_bits(cmd_buffer, rl->list_entry_l1[i], num_pic_bits);
+          }
+       }
+-      if (pic->pic_type == STD_VIDEO_H265_PICTURE_TYPE_B)
++      if (ps5_h265_pic_type(pic->pic_type) == STD_VIDEO_H265_PICTURE_TYPE_B)
+          radv_enc_code_fixed_bits(cmd_buffer, slice->flags.mvd_l1_zero_flag, 1);
+       if (pps->flags.cabac_init_present_flag)
+          radv_enc_code_fixed_bits(cmd_buffer, slice->flags.cabac_init_flag, 1);
+       if (pic->flags.slice_temporal_mvp_enabled_flag) {
+-         if (pic->pic_type == STD_VIDEO_H265_PICTURE_TYPE_B)
++         if (ps5_h265_pic_type(pic->pic_type) == STD_VIDEO_H265_PICTURE_TYPE_B)
+             radv_enc_code_fixed_bits(cmd_buffer, slice->flags.collocated_from_l0_flag, 1);
+       }
+       radv_enc_code_ue(cmd_buffer, 5 - slice->MaxNumMergeCand);
+@@ -2128,7 +2147,7 @@ radv_enc_params(struct radv_cmd_buffer *cmd_buffer, const VkVideoEncodeInfoKHR *
+       pic_type = radv_enc_h264_pic_type(h264_pic->primary_pic_type);
+       radv_enc_layer_select(cmd_buffer, MIN2(h264_pic->temporal_id, max_layers));
+    } else if (h265_pic) {
+-      switch (h265_pic->pic_type) {
++      switch (ps5_h265_pic_type(h265_pic->pic_type)) {
+       case STD_VIDEO_H265_PICTURE_TYPE_P:
+       case STD_VIDEO_H265_PICTURE_TYPE_B:
+          slot_idx = h265_pic->pRefLists->RefPicList0[0];
+@@ -2136,7 +2155,7 @@ radv_enc_params(struct radv_cmd_buffer *cmd_buffer, const VkVideoEncodeInfoKHR *
+       default:
+          break;
+       }
+-      pic_type = radv_enc_h265_pic_type(h265_pic->pic_type);
++      pic_type = radv_enc_h265_pic_type(ps5_h265_pic_type(h265_pic->pic_type));
+       radv_enc_layer_select(cmd_buffer, MIN2(h265_pic->TemporalId, max_layers));
+    } else if (av1_pic) {
+       switch (av1_pic->frame_type) {
+@@ -2312,7 +2331,7 @@ radv_enc_params_hevc(struct radv_cmd_buffer *cmd_buffer, const VkVideoEncodeInfo
+    const StdVideoEncodeH265PictureInfo *h265_pic = h265_picture_info->pStdPictureInfo;
+    unsigned slot_idx_0 = 0xffffffff;
+ 
+-   switch (h265_pic->pic_type) {
++   switch (ps5_h265_pic_type(h265_pic->pic_type)) {
+    case STD_VIDEO_H265_PICTURE_TYPE_P:
+       slot_idx_0 = h265_pic->pRefLists->RefPicList0[0];
+       break;
+@@ -3281,6 +3300,20 @@ radv_video_enc_control_video_coding(struct radv_cmd_buffer *cmd_buffer, const Vk
+          }
+       }
+ 
++      /* PS5: with all-intra HEVC, VCN HRD enforcement spends only a fraction of the requested rate
++       * (measured: 5-75 Mb/s for a 200 target). No HRD plus a per-frame cap follows the target. */
++      if (vid->vk.op == VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR && ps5_hevc_intra() &&
++          (rate_control->rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR ||
++           rate_control->rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR)) {
++         for (unsigned l = 0; l < rate_control->layerCount; l++) {
++            uint32_t cap = (uint64_t)rc_layer_init[l].avg_target_bits_per_picture * 95 / 100;
++            uint32_t app = rc_per_pic[l].max_au_size_i;
++            rc_per_pic[l].max_au_size_i = app ? MIN2(app, cap) : cap;
++            rc_per_pic[l].enabled_filler_data = 0;
++            rc_per_pic[l].enforce_hrd = 0;
++         }
++      }
++
+       rate_control_init = true;
+    }
+ 
